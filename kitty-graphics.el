@@ -3725,7 +3725,11 @@ refresh based on overlay type."
                 (new-col (cdr pos)))
             (cond
              ((and (eql new-row last-row)
-                   (eql new-col last-col))
+                   (eql new-col last-col)
+                   (or (not (and (eq kitty-graphics--active-backend 'kitty)
+                                 (overlay-get ov 'kitty-graphics-file)
+                                 id))
+                       (kitty-graphics--transmitted-p id)))
               ;; Kitty keeps the image as a persistent placement, so an
               ;; unchanged position is a no-op.  Sixel pixels live in the
               ;; text grid and any redisplay of those cells (blank-display
@@ -3754,6 +3758,8 @@ refresh based on overlay type."
                                 pid))))
              ((not (kitty-graphics--ensure-transmitted
                     (overlay-get ov 'kitty-graphics-file) id))
+              (when placement
+                (kitty-graphics--forget-image-placement ov win))
               (kitty-graphics--log "refresh-ov: pid=%d deferred (transmit queued or converting)"
                               pid))
              (t
@@ -4030,7 +4036,9 @@ with heading sizes enabled get their viewport instrumented via
                 (unless (and (window-live-p w)
                              (eq (window-buffer w)
                                  (overlay-buffer ov)))
-                  (kitty-graphics--forget-image-placement ov w))))))))
+                  (kitty-graphics--forget-image-placement ov w))))
+            (unless (kitty-graphics--mpv-canonical-window)
+              (kitty-graphics--refresh-mpv-overlay))))))
     ;; Delete only placements whose window no longer shows the overlay's
     ;; buffer so images in untouched split windows do not flicker.
     (kitty-graphics--sync-begin)
@@ -4345,8 +4353,32 @@ second terminal skips the read+encode cost."
           (kitty-graphics--base64-cache-store file mtime result)
           result)))))
 
+(defun kitty-graphics--png-pixel-size (file)
+  "Return (WIDTH . HEIGHT) by reading FILE's PNG IHDR header, or nil."
+  (when (and (not (file-remote-p file))
+             (file-regular-p file))
+    (condition-case nil
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (insert-file-contents-literally file nil 0 24)
+          (when (and (= (buffer-size) 24)
+                     (equal (buffer-substring 1 17)
+                            "\211PNG\r\n\032\n\0\0\0\rIHDR"))
+            (let ((w (+ (ash (char-after 17) 24) (ash (char-after 18) 16)
+                        (ash (char-after 19) 8)  (char-after 20)))
+                  (h (+ (ash (char-after 21) 24) (ash (char-after 22) 16)
+                        (ash (char-after 23) 8)  (char-after 24))))
+              (when (and (< 0 w #x80000000) (< 0 h #x80000000))
+                (cons w h)))))
+      (file-error nil))))
+
 (defun kitty-graphics--image-pixel-size (file)
   "Return (WIDTH . HEIGHT) in pixels for image FILE, or nil."
+  (or (kitty-graphics--png-pixel-size file)
+      (kitty-graphics--identify-pixel-size file)))
+
+(defun kitty-graphics--identify-pixel-size (file)
+  "Return (WIDTH . HEIGHT) in pixels for image FILE via ImageMagick, or nil."
   (let ((identify (or (executable-find "magick")
                       (executable-find "identify"))))
     (when identify
@@ -6470,16 +6502,18 @@ panned via `kitty-graphics--doc-view-scroll-col'/`-row'.  Placeholder mode
         (if kitty
             ;; Per-window placement id so the same page in two windows gets
             ;; two distinct on-screen copies (mirrors the image path).
-            (let* ((src kitty-graphics--doc-view-src)
-                   (pw (car src)) (ph (cdr src))
-                   (spx (/ (float pw) tc)) (spy (/ (float ph) tr))
-                   (x (round (* scol spx))) (y (round (* srow spy)))
-                   (w (max 1 (min (- pw x) (round (* vc spx)))))
-                   (h (max 1 (min (- ph y) (round (* vr spy)))))
-                   (pid (kitty-graphics--record-image-placement ov win term-row term-col vc vr nil)))
-              (if (eq (kitty-graphics--effective-placement-mode) 'direct)
-                  (kitty-graphics--place-image id pid vc vr term-row term-col x y w h)
-                (kitty-graphics--kitty-place ov id pid vc vr term-row term-col)))
+            (when (kitty-graphics--ensure-transmitted
+                   (overlay-get ov 'kitty-graphics-file) id)
+              (let* ((src kitty-graphics--doc-view-src)
+                     (pw (car src)) (ph (cdr src))
+                     (spx (/ (float pw) tc)) (spy (/ (float ph) tr))
+                     (x (round (* scol spx))) (y (round (* srow spy)))
+                     (w (max 1 (min (- pw x) (round (* vc spx)))))
+                     (h (max 1 (min (- ph y) (round (* vr spy)))))
+                     (pid (kitty-graphics--record-image-placement ov win term-row term-col vc vr nil)))
+                (if (eq (kitty-graphics--effective-placement-mode) 'direct)
+                    (kitty-graphics--place-image id pid vc vr term-row term-col x y w h)
+                  (kitty-graphics--kitty-place ov id pid vc vr term-row term-col))))
           ;; Sixel (or other): erase the previous area first when it moved or
           ;; resized, since the stateless backend would otherwise leave old
           ;; pixels behind; then re-encode the page at the fit cell size.
@@ -7363,12 +7397,21 @@ the video to the top of the screen."
      ((active-minibuffer-window)
       (kitty-graphics--log "mpv: minibuffer active, holding position"))
      (t
-      (let ((win (kitty-graphics--mpv-canonical-window)))
+      (let ((win (kitty-graphics--mpv-canonical-window))
+            (proc kitty-graphics--mpv-process))
         (if (not win)
-            ;; Overlay not visible in any window — auto-pause mpv to
-            ;; stop audio + frame work, but keep the placement record
-            ;; so we can re-emit cleanly when the buffer returns.
+            ;; Overlay not visible in any window — suppress frame forwarding
+            ;; immediately, forget Kitty terminal transmits (mpv's raw frames
+            ;; can evict earlier images), and auto-pause mpv.
             (progn
+              (unless (process-get proc 'kitty-graphics-suppress)
+                (process-put proc 'kitty-graphics-suppress t)
+                (when (and (equal kitty-graphics--mpv-vo "kitty")
+                           kitty-graphics--mpv-terminal
+                           (terminal-live-p kitty-graphics--mpv-terminal))
+                  (kitty-graphics--forget-terminal-transmits
+                   kitty-graphics--mpv-terminal)
+                  (kitty-graphics--schedule-refresh)))
               (when kitty-graphics--mpv-last-row
                 (kitty-graphics--log "mpv: overlay hidden")
                 (setq kitty-graphics--mpv-last-row nil
@@ -7378,8 +7421,10 @@ the video to the top of the screen."
                 (setq kitty-graphics--mpv-auto-paused t)
                 (kitty-graphics--mpv-ipc-send
                  (list "set_property" "pause" t))))
-          ;; Visible again — if we auto-paused earlier, resume now.
+          ;; Visible again — resume frame forwarding and unpause if auto-paused.
           ;; A user-driven pause (`kitty-graphics--mpv-paused') is preserved.
+          (when (process-get proc 'kitty-graphics-suppress)
+            (process-put proc 'kitty-graphics-suppress nil))
           (when (and kitty-graphics--mpv-auto-paused
                      (not kitty-graphics--mpv-paused))
             (kitty-graphics--log "mpv: auto-resumed")
@@ -7434,6 +7479,7 @@ PROC is the mpv process, EVENT describes the state change."
     (ignore-errors (delete-process kitty-graphics--mpv-ipc-connection))
     (setq kitty-graphics--mpv-ipc-connection nil))
   (when kitty-graphics--mpv-process
+    (process-put kitty-graphics--mpv-process 'kitty-graphics-suppress t)
     (when (process-live-p kitty-graphics--mpv-process)
       (ignore-errors (kill-process kitty-graphics--mpv-process)))
     (setq kitty-graphics--mpv-process nil))
@@ -7472,18 +7518,23 @@ PROC is the mpv process, EVENT describes the state change."
       (when (markerp beg) (set-marker beg nil))
       (when (markerp end) (set-marker end nil)))
     (setq kitty-graphics--mpv-overlay nil))
-  (setq kitty-graphics--mpv-last-row nil
-        kitty-graphics--mpv-last-col nil
-        kitty-graphics--mpv-paused nil
-        kitty-graphics--mpv-auto-paused nil
-        kitty-graphics--mpv-vo nil)
-  ;; mpv's kitty VO may hide the cursor; restore it on the terminal that
-  ;; played the video.  Also force a full redisplay so Emacs repaints the
-  ;; region mpv was occupying.
-  (ignore-errors (send-string-to-terminal "\e[?25h" kitty-graphics--mpv-terminal))
-  (setq kitty-graphics--mpv-terminal nil)
-  (force-mode-line-update t)
-  (when (fboundp 'redraw-display) (redraw-display)))
+  (let ((term kitty-graphics--mpv-terminal)
+        (kitty-vo (equal kitty-graphics--mpv-vo "kitty")))
+    (setq kitty-graphics--mpv-last-row nil
+          kitty-graphics--mpv-last-col nil
+          kitty-graphics--mpv-paused nil
+          kitty-graphics--mpv-auto-paused nil
+          kitty-graphics--mpv-vo nil)
+    ;; mpv's kitty VO may hide the cursor and evict terminal-side image data;
+    ;; restore cursor, forget transmitted IDs, and refresh visible images.
+    (when (and kitty-vo term (terminal-live-p term))
+      (kitty-graphics--forget-terminal-transmits term))
+    (ignore-errors (send-string-to-terminal "\e[?25h" term))
+    (setq kitty-graphics--mpv-terminal nil)
+    (force-mode-line-update t)
+    (when (fboundp 'redraw-display) (redraw-display))
+    (when (and kitty-vo term (terminal-live-p term))
+      (kitty-graphics--schedule-refresh))))
 
 (defun kitty-graphics--mpv-vo-args (vo col row width-px height-px video-cols video-rows)
   "Return the mpv argument list selecting and configuring video output VO.
