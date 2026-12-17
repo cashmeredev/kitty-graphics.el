@@ -4315,8 +4315,32 @@ second terminal skips the read+encode cost."
           (kitty-graphics--base64-cache-store file mtime result)
           result)))))
 
+(defun kitty-graphics--png-pixel-size (file)
+  "Return (WIDTH . HEIGHT) by reading FILE's PNG IHDR header, or nil."
+  (when (and (not (file-remote-p file))
+             (file-regular-p file))
+    (condition-case nil
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (insert-file-contents-literally file nil 0 24)
+          (when (and (= (buffer-size) 24)
+                     (equal (buffer-substring 1 17)
+                            "\211PNG\r\n\032\n\0\0\0\rIHDR"))
+            (let ((w (+ (ash (char-after 17) 24) (ash (char-after 18) 16)
+                        (ash (char-after 19) 8)  (char-after 20)))
+                  (h (+ (ash (char-after 21) 24) (ash (char-after 22) 16)
+                        (ash (char-after 23) 8)  (char-after 24))))
+              (when (and (< 0 w #x80000000) (< 0 h #x80000000))
+                (cons w h)))))
+      (file-error nil))))
+
 (defun kitty-graphics--image-pixel-size (file)
   "Return (WIDTH . HEIGHT) in pixels for image FILE, or nil."
+  (or (kitty-graphics--png-pixel-size file)
+      (kitty-graphics--identify-pixel-size file)))
+
+(defun kitty-graphics--identify-pixel-size (file)
+  "Return (WIDTH . HEIGHT) in pixels for image FILE via ImageMagick, or nil."
   (let ((identify (or (executable-find "magick")
                       (executable-find "identify"))))
     (when identify
