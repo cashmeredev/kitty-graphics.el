@@ -3991,7 +3991,9 @@ heading blocks while their cached coordinates are still valid."
              (buffer-local-value 'kitty-graphics--heading-sizes-enabled
                                  (window-buffer win)))
     (kitty-graphics--heading-scan-window win))
-  (when (buffer-local-value 'kitty-graphics--overlays (window-buffer win))
+  (when (and (buffer-local-value 'kitty-graphics--overlays (window-buffer win))
+             (or (null (window-old-buffer win))
+                 (eq (window-old-buffer win) (window-buffer win))))
     (kitty-graphics--log "on-scroll: win=%s buf=%s" win (buffer-name (window-buffer win)))
     (kitty-graphics--heading-erase-window-blocks win)
     (set-window-parameter win 'kitty-graphics-sig nil)
@@ -3999,11 +4001,12 @@ heading blocks while their cached coordinates are still valid."
 
 (defun kitty-graphics--on-buffer-change (_frame-or-window)
   "Handle buffer change for image refresh.
-Deletes placements for buffers no longer visible in any window,
-then invalidates position caches and schedules a refresh.
-Newly displayed org buffers with heading sizes enabled get their
-viewport instrumented via `kitty-graphics--heading-scan-visible'."
-  (kitty-graphics--log "on-buffer-change: cleaning up non-visible placements")
+Deletes placements whose window no longer displays the overlay's
+buffer, leaving unchanged windows untouched, and schedules a prompt
+refresh for newly displayed buffers.  Newly displayed org buffers
+with heading sizes enabled get their viewport instrumented via
+`kitty-graphics--heading-scan-visible'."
+  (kitty-graphics--log "on-buffer-change: cleaning up stale placements")
   (kitty-graphics--heading-scan-visible)
   (kitty-graphics--invalidate-window-signatures)
   ;; Find which buffers are currently visible
@@ -4028,46 +4031,40 @@ viewport instrumented via `kitty-graphics--heading-scan-visible'."
                              (eq (window-buffer w)
                                  (overlay-buffer ov)))
                   (kitty-graphics--forget-image-placement ov w))))))))
-    ;; Delete placements for buffers that are no longer in any window
-    (dolist (buf (buffer-list))
-      (with-current-buffer buf
-        (when (and kitty-graphics--overlays
-                   (not (memq buf visible-bufs)))
-          (kitty-graphics--log "on-buffer-change: deleting placements for hidden buf=%s"
-                          (buffer-name))
-          (dolist (ov kitty-graphics--overlays)
-            (when (overlay-buffer ov)
-              (if (overlay-get ov 'kitty-graphics-heading)
-                  (kitty-graphics--heading-reset ov)
-                ;; Image overlay — delete all terminal placements, including
-                ;; multiple windows that were showing this buffer.
-                (kitty-graphics--delete-image-placements ov))))))))
-  ;; Reset cache for visible buffers so they re-place correctly.  Delete the
-  ;; terminal placements FIRST (via `kitty-graphics--delete-image-placements',
-  ;; which also clears the record + last-row/col) — nil-ing the record
-  ;; without deleting would orphan the on-screen copy at its old position
-  ;; (a ghost) because the next refresh allocates a fresh placement id.
-  ;; Heading overlays preserve cache (same rationale as on-window-change).
-  (kitty-graphics--sync-begin)
-  (unwind-protect
-      (dolist (buf (buffer-list))
-        (with-current-buffer buf
-          (dolist (ov kitty-graphics--overlays)
-            (when (and (overlay-buffer ov)
-                       (not (overlay-get ov 'kitty-graphics-heading)))
-              (kitty-graphics--delete-image-placements ov)))))
-    (kitty-graphics--sync-end))
-  ;; Longer debounce: cancel any fast leading-edge cooldown and
-  ;; schedule a 0.1s delayed refresh to let buffer switch settle.
+    ;; Delete only placements whose window no longer shows the overlay's
+    ;; buffer so images in untouched split windows do not flicker.
+    (kitty-graphics--sync-begin)
+    (unwind-protect
+        (dolist (buf (buffer-list))
+          (with-current-buffer buf
+            (when kitty-graphics--overlays
+              (let ((hidden (not (memq buf visible-bufs))))
+                (dolist (ov kitty-graphics--overlays)
+                  (when (overlay-buffer ov)
+                    (cond
+                     ((overlay-get ov 'kitty-graphics-heading)
+                      (when hidden
+                        (kitty-graphics--heading-reset ov)))
+                     ((overlay-get ov 'kitty-graphics-placements)
+                      (dolist (entry (copy-sequence
+                                      (overlay-get ov 'kitty-graphics-placements)))
+                        (let ((w (car entry)))
+                          (unless (and (window-live-p w)
+                                       (eq (window-buffer w) buf))
+                            (kitty-graphics--delete-image-placement ov entry)
+                            (kitty-graphics--forget-image-placement ov w))))
+                      (unless (overlay-get ov 'kitty-graphics-placements)
+                        (overlay-put ov 'kitty-graphics-last-row nil)
+                        (overlay-put ov 'kitty-graphics-last-col nil)))
+                     (hidden
+                      (kitty-graphics--delete-image-placements ov)))))))))
+      (kitty-graphics--sync-end)))
+  ;; Cancel any active scroll cooldown so the newly displayed buffer
+  ;; paints on the next event-loop tick instead of waiting 100ms.
   (when kitty-graphics--render-timer
-    (cancel-timer kitty-graphics--render-timer))
-  (setq kitty-graphics--refresh-pending nil
-        kitty-graphics--render-timer
-        (run-at-time 0.1 nil
-                     (lambda ()
-                       (setq kitty-graphics--render-timer nil
-                             kitty-graphics--force-redisplay t)
-                       (kitty-graphics--refresh)))))
+    (cancel-timer kitty-graphics--render-timer)
+    (setq kitty-graphics--render-timer nil))
+  (kitty-graphics--schedule-refresh t))
 
 (defun kitty-graphics--frame-resized-p (frame)
   "Return non-nil if FRAME's pixel size changed since the last call.
@@ -4095,6 +4092,20 @@ the next placement."
                       (hash-table-count h))
       (clrhash h))))
 
+(defun kitty-graphics--window-layout-changed-p (frame)
+  "Return non-nil if FRAME's window geometry changed since the last call.
+Records the new layout on FRAME so subsequent calls compare against it.
+Emacs invokes `window-size-change-functions' on buffer switches even when
+every window keeps its exact geometry; comparing edges lets
+`kitty-graphics--on-window-change' skip pure buffer switches already
+handled by `kitty-graphics--on-buffer-change'."
+  (let ((layout (mapcar (lambda (w)
+                          (list w (window-edges w) (window-body-edges w)))
+                        (window-list frame 'nomini)))
+        (prev (frame-parameter frame 'kitty-graphics-window-layout)))
+    (set-frame-parameter frame 'kitty-graphics-window-layout layout)
+    (not (equal layout prev))))
+
 (defun kitty-graphics--on-window-change (frame)
   "Handle window configuration change for image refresh.
 Invalidates cell pixel size, deletes stale image placements, then
@@ -4104,71 +4115,75 @@ transmitted-image set so kitty re-receives evicted image data.  Uses a
 longer debounce than normal refresh to let Emacs finish window layout
 transitions (e.g., when closing a split, Emacs briefly shows two
 windows for the same buffer before settling to one)."
-  (kitty-graphics--log "on-window-change: deleting stale placements and invalidating cell size")
-  (kitty-graphics--heading-scan-visible)
-  (kitty-graphics--invalidate-window-signatures)
-  (setq kitty-graphics--cell-pixel-width nil
-        kitty-graphics--cell-pixel-height nil)
-  ;; Invalidate FRAME's terminal cell-size parameter too, so the
-  ;; per-terminal query guard re-queries it (a resize can change the
-  ;; pixel cell size, and the guard keys on the parameter, not the global).
-  ;; When the frame itself resized, the terminal may have dropped image
-  ;; data during its relayout, so forget the transmitted set and let the
-  ;; refresh re-transmit (issue #36).
-  (let ((term (and (frame-live-p frame) (frame-terminal frame))))
-    (when (and term (terminal-live-p term))
-      (set-terminal-parameter term 'kitty-graphics-cell-w nil)
-      (set-terminal-parameter term 'kitty-graphics-cell-h nil)
-      (when (kitty-graphics--frame-resized-p frame)
-        (kitty-graphics--forget-terminal-transmits term))))
-  ;; Clear stale per-window records on any mpv overlay so the next
-  ;; refresh recomputes coordinates against the new layout.  The mpv
-  ;; overlay is NEVER pushed onto `kitty-graphics--overlays' (mpv has no
-  ;; kitty placement ID), so the dolist below would not touch it; it
-  ;; lives only on the buffer-local `kitty-graphics--mpv-overlay'.
-  (dolist (buf (buffer-list))
-    (with-current-buffer buf
-      (when (and kitty-graphics--mpv-overlay
-                 (overlay-buffer kitty-graphics--mpv-overlay))
-        (overlay-put kitty-graphics--mpv-overlay 'kitty-graphics-placements nil))))
-  ;; Delete image placements before clearing their cached positions.
-  ;; Window splits/resizes can move an image from the middle of the old
-  ;; window to the center of the new pane(s).  A buffer can also be shown
-  ;; in multiple windows, and closing one of those windows leaves terminal
-  ;; pixels that no remaining window can discover from `posn-at-point'.
-  ;; Therefore image placements are tracked and deleted per window before
-  ;; the cache is reset.  Some terminals do not reliably erase an old
-  ;; direct placement when it is re-placed at a different geometry, and
-  ;; Sixel is stateless and must be explicitly overwritten.
-  ;;
-  ;; Heading multicell blocks are erased at their cached position here
-  ;; too: unlike a scroll (handled by `kitty-graphics--on-window-scroll',
-  ;; which preserves the cache for old→new comparison), a layout change
-  ;; can drop a popup/minibuffer window over the buffer, and Emacs will
-  ;; not repaint the cells the block occupies — so the stale glyphs would
-  ;; bleed into the popup unless we wipe them explicitly.
-  (kitty-graphics--sync-begin)
-  (unwind-protect
-      (progn
-        (kitty-graphics--heading-erase-all)
-        (dolist (buf (buffer-list))
-          (with-current-buffer buf
-            (dolist (ov kitty-graphics--overlays)
-              (when (and (overlay-buffer ov)
-                         (not (overlay-get ov 'kitty-graphics-heading)))
-                (kitty-graphics--delete-image-placements ov))))))
-    (kitty-graphics--sync-end))
-  ;; Longer debounce: cancel any fast leading-edge cooldown and
-  ;; schedule a 0.1s delayed refresh to let window layout settle.
-  (when kitty-graphics--render-timer
-    (cancel-timer kitty-graphics--render-timer))
-  (setq kitty-graphics--refresh-pending nil
-        kitty-graphics--render-timer
-        (run-at-time 0.1 nil
-                     (lambda ()
-                       (setq kitty-graphics--render-timer nil
-                             kitty-graphics--force-redisplay t)
-                       (kitty-graphics--refresh)))))
+  (let ((resized (and (frame-live-p frame) (kitty-graphics--frame-resized-p frame)))
+        (layout-changed (and (frame-live-p frame)
+                             (kitty-graphics--window-layout-changed-p frame))))
+    (when (or resized layout-changed)
+      (kitty-graphics--log "on-window-change: deleting stale placements and invalidating cell size")
+      (kitty-graphics--heading-scan-visible)
+      (kitty-graphics--invalidate-window-signatures)
+      (setq kitty-graphics--cell-pixel-width nil
+            kitty-graphics--cell-pixel-height nil)
+      ;; Invalidate FRAME's terminal cell-size parameter too, so the
+      ;; per-terminal query guard re-queries it (a resize can change the
+      ;; pixel cell size, and the guard keys on the parameter, not the global).
+      ;; When the frame itself resized, the terminal may have dropped image
+      ;; data during its relayout, so forget the transmitted set and let the
+      ;; refresh re-transmit (issue #36).
+      (let ((term (and (frame-live-p frame) (frame-terminal frame))))
+        (when (and term (terminal-live-p term))
+          (set-terminal-parameter term 'kitty-graphics-cell-w nil)
+          (set-terminal-parameter term 'kitty-graphics-cell-h nil)
+          (when resized
+            (kitty-graphics--forget-terminal-transmits term))))
+      ;; Clear stale per-window records on any mpv overlay so the next
+      ;; refresh recomputes coordinates against the new layout.  The mpv
+      ;; overlay is NEVER pushed onto `kitty-graphics--overlays' (mpv has no
+      ;; kitty placement ID), so the dolist below would not touch it; it
+      ;; lives only on the buffer-local `kitty-graphics--mpv-overlay'.
+      (dolist (buf (buffer-list))
+        (with-current-buffer buf
+          (when (and kitty-graphics--mpv-overlay
+                     (overlay-buffer kitty-graphics--mpv-overlay))
+            (overlay-put kitty-graphics--mpv-overlay 'kitty-graphics-placements nil))))
+      ;; Delete image placements before clearing their cached positions.
+      ;; Window splits/resizes can move an image from the middle of the old
+      ;; window to the center of the new pane(s).  A buffer can also be shown
+      ;; in multiple windows, and closing one of those windows leaves terminal
+      ;; pixels that no remaining window can discover from `posn-at-point'.
+      ;; Therefore image placements are tracked and deleted per window before
+      ;; the cache is reset.  Some terminals do not reliably erase an old
+      ;; direct placement when it is re-placed at a different geometry, and
+      ;; Sixel is stateless and must be explicitly overwritten.
+      ;;
+      ;; Heading multicell blocks are erased at their cached position here
+      ;; too: unlike a scroll (handled by `kitty-graphics--on-window-scroll',
+      ;; which preserves the cache for old→new comparison), a layout change
+      ;; can drop a popup/minibuffer window over the buffer, and Emacs will
+      ;; not repaint the cells the block occupies — so the stale glyphs would
+      ;; bleed into the popup unless we wipe them explicitly.
+      (kitty-graphics--sync-begin)
+      (unwind-protect
+          (progn
+            (kitty-graphics--heading-erase-all)
+            (dolist (buf (buffer-list))
+              (with-current-buffer buf
+                (dolist (ov kitty-graphics--overlays)
+                  (when (and (overlay-buffer ov)
+                             (not (overlay-get ov 'kitty-graphics-heading)))
+                    (kitty-graphics--delete-image-placements ov))))))
+        (kitty-graphics--sync-end))
+      ;; Longer debounce: cancel any fast leading-edge cooldown and
+      ;; schedule a 0.1s delayed refresh to let window layout settle.
+      (when kitty-graphics--render-timer
+        (cancel-timer kitty-graphics--render-timer))
+      (setq kitty-graphics--refresh-pending nil
+            kitty-graphics--render-timer
+            (run-at-time 0.1 nil
+                         (lambda ()
+                           (setq kitty-graphics--render-timer nil
+                                 kitty-graphics--force-redisplay t)
+                           (kitty-graphics--refresh)))))))
 
 (defun kitty-graphics--any-visible-overlays-p ()
   "Return non-nil when any visible window's buffer holds kitty-graphics overlays.
@@ -4244,17 +4259,32 @@ that bailed early leaves the old signatures so the next
    (lambda (w) (set-window-parameter w 'kitty-graphics-sig nil))
    nil t))
 
+(defun kitty-graphics--pending-buffer-change-p ()
+  "Return non-nil when any visible window has an uncommitted buffer change."
+  (catch 'pending
+    (walk-windows
+     (lambda (w)
+       (when (and (window-old-buffer w)
+                  (not (eq (window-old-buffer w) (window-buffer w))))
+         (throw 'pending t)))
+     nil 'visible)
+    nil))
+
 (defun kitty-graphics--on-redisplay ()
   "Post-command hook to schedule image refresh.
 Early-exits when no visible window has any kitty-graphics overlays so
 unrelated buffers (dired, magit, scratch, ...) pay no timer or
 redisplay cost, and skips while user feedback is in the echo area.
+Also defers when a window's buffer change has not yet reached
+`window-buffer-change-functions', letting `kitty-graphics--on-buffer-change'
+delete old placements before painting the new buffer.
 When `kitty-graphics-skip-clean-refresh' is enabled and no forced refresh
 is pending, windows whose signatures are unchanged since the last
 refresh schedule nothing at all."
   (when (and (kitty-graphics--any-visible-overlays-p)
              (not (active-minibuffer-window))
              (not (current-message))
+             (not (kitty-graphics--pending-buffer-change-p))
              (not (and kitty-graphics-skip-clean-refresh
                        (not kitty-graphics--force-redisplay)
                        (kitty-graphics--windows-clean-p))))
