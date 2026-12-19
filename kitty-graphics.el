@@ -774,9 +774,11 @@ Each backend alist maps operation symbols to functions:
   `cleanup'     — (file id): cleanup resources for file
   `cleanup-all' — (): cleanup all resources.")
 
-(defvar kitty-graphics--next-id 1
-  "Next image ID to assign (1-4294967295).
-With direct placements, any uint32 ID works — no 256-color constraint.")
+(defvar kitty-graphics--next-id (1+ (random #xffffff))
+  "Next image ID to assign (1-16777215).
+Starts at random so that several Emacs sessions in one terminal rarely
+collide.  Each session counts and wraps on its own with no coordination,
+so a clash is unlikely, not impossible.")
 
 (define-obsolete-variable-alias 'kitty-gfx-cache-size 'kitty-graphics-cache-size "1.3.0")
 
@@ -4603,10 +4605,13 @@ With direct placements, COLS and ROWS map directly to terminal columns/rows."
 ;;;; Overlay management
 
 (defun kitty-graphics--alloc-id ()
-  "Allocate a new image ID (1-4294967295)."
+  "Allocate a new image ID (1-16777215).
+Kitty image protocol allows 4294967295 (2³² − 1) IDs.  On tmux, the
+maximum image ID is limited to 24 bit color space, and the maximum ID is
+#xffffff 16777215 (2²⁴ − 1).  We use this limit to support tmux."
   (let ((id kitty-graphics--next-id))
     (setq kitty-graphics--next-id (1+ kitty-graphics--next-id))
-    (when (> kitty-graphics--next-id 4294967295)
+    (when (> kitty-graphics--next-id #xffffff)
       (kitty-graphics--log "alloc-id: WRAP next-id reset to 1")
       (setq kitty-graphics--next-id 1))
     (kitty-graphics--log "alloc-id: %d" id)
