@@ -1387,13 +1387,13 @@ are pushed back onto `unread-command-events'."
               (done nil)
               (deadline (+ (float-time) 1.0)))
           ;; Save cursor, CR to column 1, then interleaved CPR + OSC 66
-          ;; tests, DSR sentinel, erase line, restore cursor.
+          ;; tests, DSR sentinel, restore cursor.
           (send-string-to-terminal
            (concat "\e7\r\e[6n"                 ; save + CR + CPR1
                    "\e]66;w=2; \a\e[6n"         ; width test + CPR2
                    "\e]66;s=2; \a\e[6n"         ; scale test + CPR3
                    "\e[5n"                       ; DSR sentinel
-                   "\e[2K\e8"))                  ; erase line + restore
+                   "\e8"))                       ; restore
           ;; Read until the full DSR reply (ESC [ 0 n) or timeout
           (while (and (not done) (< (float-time) deadline))
             (let ((ch (read-event nil nil 0.1)))
@@ -1427,7 +1427,10 @@ are pushed back onto `unread-command-events'."
                     (kitty-graphics--log "text-sizing: no support"))))
               (kitty-graphics--log "text-sizing: parse failed (got %d CPRs) raw=%S"
                                (length cols) response)
-              (setq kitty-graphics--text-sizing-support 'none)))
+              (setq kitty-graphics--text-sizing-support 'none))
+            ;; Redraw only when the tests wrote cells
+            (unless (and (>= (length cols) 3) (= (nth 0 cols) (nth 1 cols) (nth 2 cols)))
+              (redraw-frame)))
           ;; Flush any remaining terminal responses
           (let ((flush-deadline (+ (float-time) 0.1)))
             (while (< (float-time) flush-deadline)
