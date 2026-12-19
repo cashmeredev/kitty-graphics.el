@@ -5859,7 +5859,13 @@ The image generation pipeline does not require a GUI."
                                    (not (string-prefix-p "unspecified" fg)))
                               fg
                             "Black"))
-                        :background "Transparent"))))
+                        :background "Transparent"
+                        ;; Match the 10pt document font to the terminal font: without a screen
+                        ;; to measure, org renders at 140 dpi and the terminal enlarges the
+                        ;; image.  Size by the cell width, 0.6 of the font size in a monospace
+                        ;; font; the cell height includes line spacing.
+                        :scale (* (or (plist-get org-format-latex-options :scale) 1.0)
+                                  (/ (* 12 (car (kitty-graphics--cell-pixel-size))) 140.0))))))
             ;; Suppress clear-image-cache which requires a GUI frame.
             (cl-letf (((symbol-function 'clear-image-cache) #'ignore))
               (org--latex-preview-region start stop))))))
