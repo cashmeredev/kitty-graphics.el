@@ -5863,7 +5863,7 @@ The image generation pipeline does not require a GUI."
             ;; Suppress clear-image-cache which requires a GUI frame.
             (cl-letf (((symbol-function 'clear-image-cache) #'ignore))
               (org--latex-preview-region start stop))))))
-    (funcall orig-fn arg beg end)))
+    (funcall orig-fn arg)))
 
 (defun kitty-graphics--org-make-preview-overlay-advice (orig-fn beg end movefile imagetype)
   "Around advice for `org--make-preview-overlay'.
